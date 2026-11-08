@@ -2,6 +2,7 @@ import { StreamableHTTPTransport } from '@hono/mcp';
 import { Hono } from 'hono';
 import type { Context } from 'hono';
 import { cors } from 'hono/cors';
+import { HTTPException } from 'hono/http-exception';
 
 import { identifyRequest } from '../lib/client-identity.js';
 import { createServer } from '../server.js';
@@ -105,8 +106,39 @@ app.all(MCP_PATH, handleMcp);
 // protocol methods on `/` to the same handler. GET `/` stays the landing page.
 app.on(['POST', 'DELETE'], '/', handleMcp);
 
+/** The JSON-RPC message of a transport rejection body, cut short for the log. */
+async function rejectionReason(res: Response): Promise<string | undefined> {
+  try {
+    const body = (await res.clone().json()) as { error?: { message?: unknown } };
+    const message = body.error?.message;
+    return typeof message === 'string' ? message.slice(0, 200) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 // Never leak stack traces or internal paths to clients (spec §7).
-app.onError((error, c) => {
+app.onError(async (error, c) => {
+  // The Streamable HTTP transport rejects bad requests (accept, content-type,
+  // protocol version, parse errors) with an HTTPException carrying a ready
+  // JSON-RPC response. Pass it through: turning it into a 500 hides the reason
+  // from both the client and the logs.
+  if (error instanceof HTTPException) {
+    const res = error.getResponse();
+    console.warn(
+      JSON.stringify({
+        level: 'warn',
+        msg: 'http_rejected',
+        status: res.status,
+        reason: (await rejectionReason(res)) ?? error.message,
+        method: c.req.method,
+        protocolVersion: c.req.header('mcp-protocol-version') ?? null,
+        accept: c.req.header('accept') ?? null,
+        contentType: c.req.header('content-type') ?? null,
+      }),
+    );
+    return res;
+  }
   console.error(
     JSON.stringify({ level: 'error', msg: 'http_error', error: String(error) }),
   );
